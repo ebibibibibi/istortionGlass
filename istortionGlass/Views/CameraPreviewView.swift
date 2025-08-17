@@ -44,14 +44,17 @@ struct CameraPreviewView: UIViewRepresentable {
 
         // ピクセルフォーマットは RenderPipeline と一致させること（.bgra8Unorm）
         mtkView.colorPixelFormat = .bgra8Unorm
+        
+        // MSAA設定: Apple GPUのTBDRで非常に効率的
+        mtkView.sampleCount = 4
 
         // 描画モード: 連続描画（display link 駆動）
         mtkView.preferredFramesPerSecond = 30
         mtkView.enableSetNeedsDisplay = false // 手動トリガを使わない
         mtkView.isPaused = false              // 常時 draw(in:) が呼ばれる
 
-        // Renderer 構築（デバイス共有）
-        let metalRenderer = MetalRenderer(device: device)
+        // Renderer 構築（デバイス共有、MSAAサンプル数も同期）
+        let metalRenderer = MetalRenderer(device: device, sampleCount: 4)
         metalRenderer.performanceMonitor = performanceMonitor
 
         // CameraManager からのテクスチャ通知を受ける

@@ -42,6 +42,12 @@ class MetalRenderer: NSObject {
     /// 入力テクスチャ（外部から差す場合に使用可、実際は render() 引数で受けてる）
     var inputTexture: MTLTexture?
     
+    // MARK: - MSAA Properties
+    /// MSAAのサンプル数（1=無効, 4=4xMSAA）
+    private let sampleCount: Int
+    /// MSAAテクスチャ（マルチサンプル描画用）
+    private var msaaTexture: MTLTexture?
+    
     // エフェクト指定
     var currentEffect: DistortionEffect = .none
     var isPassthroughMode: Bool = false
@@ -69,9 +75,13 @@ class MetalRenderer: NSObject {
     }
     
     // MARK: - Initialization
-    init(device: MTLDevice) {
+    init(device: MTLDevice, sampleCount: Int = 4) {
         self.device = device
-        // GPU に仕事を依頼するための命令書（コマンドバッファ）を発行する“工場”を作る
+        // MSAA設定（1=無効, 4=4xMSAA, 8=8xMSAA）
+        // Apple GPUでは4xが最も効率的
+        self.sampleCount = max(1, sampleCount)
+        
+        // GPU に仕事を依頼するための命令書（コマンドバッファ）を発行する"工場"を作る
         guard let commandQueue = device.makeCommandQueue() else {
             fatalError("Failed to create command queue")
         }
@@ -166,6 +176,12 @@ class MetalRenderer: NSObject {
         lastFrameTime = CACurrentMediaTime()
     }
     
+    /// MSAAの設定を取得
+    func getMSAASampleCount() -> Int { sampleCount }
+    
+    /// MSAAが有効かどうか
+    func isMSAAEnabled() -> Bool { sampleCount > 1 }
+    
     // MARK: - Private Methods
     /// シェーダ読み込み＆パイプライン作成
     private func setupMetal() {
@@ -185,6 +201,10 @@ class MetalRenderer: NSObject {
             pipelineDescriptor.fragmentFunction = fragmentFunction
             // 出力のピクセルフォーマットは CAMetalLayer.pixelFormat と一致させる
             pipelineDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            
+            // MSAA設定: Apple GPUでは非常に効率的
+            pipelineDescriptor.sampleCount = sampleCount
+            
             do {
                 pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
             } catch {
@@ -198,6 +218,10 @@ class MetalRenderer: NSObject {
             passthroughDescriptor.vertexFunction = vertexFunction
             passthroughDescriptor.fragmentFunction = passthroughFunction
             passthroughDescriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            
+            // パススルーでもMSAAを適用
+            passthroughDescriptor.sampleCount = sampleCount
+            
             do {
                 passthroughPipelineState = try device.makeRenderPipelineState(descriptor: passthroughDescriptor)
             } catch {
@@ -259,13 +283,55 @@ class MetalRenderer: NSObject {
         contents.pointee = uniforms
     }
     
-    /// 表示用レンダーパス（描画先＝drawable.texture）
+    /// MSAAテクスチャを作成（drawable サイズに合わせて）
+    private func createMSAATexture(width: Int, height: Int) -> MTLTexture? {
+        guard sampleCount > 1 else { return nil }
+        
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.textureType = .type2DMultisample
+        descriptor.sampleCount = sampleCount
+        descriptor.usage = [.renderTarget]
+        // Apple GPUのTBDRでは、MSAAテクスチャもタイルメモリ内で処理される
+        descriptor.storageMode = .private // GPU専用メモリで高速化
+        
+        return device.makeTexture(descriptor: descriptor)
+    }
+    
+    /// 表示用レンダーパス（MSAA対応・深度バッファ最適化）
     private func createRenderPassDescriptor(for drawable: CAMetalDrawable) -> MTLRenderPassDescriptor {
         let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].texture = drawable.texture
-        descriptor.colorAttachments[0].loadAction = .clear   // まずクリア
-        descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        descriptor.colorAttachments[0].storeAction = .store  // 画面に出すので保存
+        
+        // === カラーアタッチメント設定 ===
+        if sampleCount > 1 {
+            // MSAAが有効な場合：MSAAテクスチャに描画し、drawableにresolve
+            let width = drawable.texture.width
+            let height = drawable.texture.height
+            
+            // MSAAテクスチャを作成または再利用
+            if msaaTexture == nil || 
+               msaaTexture!.width != width || 
+               msaaTexture!.height != height {
+                msaaTexture = createMSAATexture(width: width, height: height)
+            }
+            
+            descriptor.colorAttachments[0].texture = msaaTexture
+            descriptor.colorAttachments[0].loadAction = .clear
+            descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            descriptor.colorAttachments[0].storeAction = .multisampleResolve
+            descriptor.colorAttachments[0].resolveTexture = drawable.texture
+        } else {
+            // MSAAが無効な場合：従来通りdrawableに直接描画
+            descriptor.colorAttachments[0].texture = drawable.texture
+            descriptor.colorAttachments[0].loadAction = .clear
+            descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            descriptor.colorAttachments[0].storeAction = .store
+        }
+        
         return descriptor
     }
 }
